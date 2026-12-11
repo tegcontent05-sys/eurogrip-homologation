@@ -71,6 +71,7 @@ button,input{font:inherit;color:inherit}
 .choices{margin-top:12px}
 .choices button{margin:6px 6px 0 0;padding:10px 14px;border:1.5px solid var(--blue);color:var(--blue);border-radius:8px;background:#fff;cursor:pointer;font:700 18px/1 var(--cond);letter-spacing:0.03em}
 .hint{font-size:14px;color:var(--muted);margin:10px 0 0}
+.again{display:block;width:100%;margin-top:22px;padding:14px;border:0;border-radius:12px;background:var(--blue);color:#fff;font:700 22px/1 var(--cond);letter-spacing:.01em;cursor:pointer}
 
 /* camera overlay */
 .cam{position:fixed;inset:0;background:#000;z-index:10;display:none;flex-direction:column}
@@ -120,7 +121,6 @@ button,input{font:inherit;color:inherit}
 </main>
 
 <div class="cam" id="cam" role="dialog" aria-label="Barcode scanner">
-  <video id="video" playsinline muted></video>
   <div class="frame" aria-hidden="true"></div>
   <p class="tip">Hold the barcode inside the box, about a hand's length away</p>
   <div class="help" id="camHelp" hidden>
@@ -158,7 +158,7 @@ function setStatus(text, isErr){
   $("status").classList.toggle("show", !!text);
   $("statusText").innerHTML = isErr ? '<span class="err">'+esc(text)+'</span>' : esc(text||"");
 }
-function show(html){ const b=$("result"); b.innerHTML=html; b.classList.add("show"); b.scrollIntoView({behavior:"smooth",block:"start"}); }
+function show(html){ const b=$("result"); b.innerHTML=html+'<button type="button" class="again" onclick="document.getElementById(\'scanBtn\').click()">Scan another tyre</button>'; b.classList.add("show"); b.scrollIntoView({behavior:"smooth",block:"start"}); }
 
 function renderSku(sku, via){
   const codes = SKUS[sku];
@@ -223,15 +223,16 @@ let detector = null;
   }catch(_){ detector = null; }
 })();
 
-let stream = null, running = false, timer = null, helpTimer = null, tick = 0;
+let stream = null, running = false, timer = null, helpTimer = null, tick = 0, session = 0;
 const canvas = document.createElement("canvas");
 const ctx = canvas.getContext("2d", {willReadFrequently:true});
 
 function closeCam(){
-  running = false;
+  running = false; session++;
   clearTimeout(timer); clearTimeout(helpTimer);
   if(stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; }
-  $("video").srcObject = null;
+  const old = $("video");
+  if(old){ try{ old.pause(); }catch(_){} old.srcObject = null; old.remove(); }
   $("cam").classList.remove("show");
   $("camHelp").hidden = true;
 }
@@ -254,9 +255,10 @@ function grab(video, wide){
   return canvas;
 }
 
-async function scanLoop(){
-  if(!running) return;
+async function scanLoop(id){
+  if(!running || id !== session) return;
   const v = $("video");
+  if(!v) return;
   try{
     if(detector){
       const codes = await detector.detect(v);
@@ -269,7 +271,34 @@ async function scanLoop(){
       }
     }
   }catch(_){}
-  timer = setTimeout(scanLoop, detector ? 120 : 200);
+  if(running && id === session) timer = setTimeout(()=>scanLoop(id), detector ? 120 : 200);
+}
+
+function stopStream(){
+  if(stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; }
+  const old = $("video");
+  if(old){ old.srcObject = null; old.remove(); }
+}
+
+// Make a new <video> each time (iPhone freezes when one is reused), then wait for real frames
+async function startCamera(){
+  const v = document.createElement("video");
+  v.id = "video"; v.muted = true; v.playsInline = true; v.autoplay = true;
+  v.setAttribute("playsinline",""); v.setAttribute("muted",""); v.setAttribute("autoplay","");
+  $("cam").prepend(v);
+  stream = await navigator.mediaDevices.getUserMedia({audio:false, video:{
+    facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}
+  }});
+  v.srcObject = stream;
+  try{ await v.play(); }catch(_){}
+  const t0 = Date.now();
+  while(Date.now() - t0 < 3000){
+    if(v.readyState >= 2 && v.videoWidth > 0) break;
+    await new Promise(r=>setTimeout(r,100));
+  }
+  if(!(v.readyState >= 2 && v.videoWidth > 0)) return false;
+  await tuneCamera(stream.getVideoTracks()[0]);
+  return true;
 }
 
 async function tuneCamera(track){
@@ -291,18 +320,17 @@ $("scanBtn").addEventListener("click", async ()=>{
   $("result").classList.remove("show"); setStatus("");
   $("cam").classList.add("show");
   try{
-    stream = await navigator.mediaDevices.getUserMedia({audio:false, video:{
-      facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}
-    }});
-    const v = $("video");
-    v.srcObject = stream;
-    await v.play();
-    await tuneCamera(stream.getVideoTracks()[0]);
+    const id = ++session;
+    let ok = await startCamera();
+    if(!ok && id === session){ stopStream(); if(id === session) ok = await startCamera(); }   // iPhone sometimes needs a second try
+    if(id !== session){ stopStream(); return; }                            // closed while starting
+    if(!ok) throw {name:"NoPicture"};
     running = true; tick = 0;
     helpTimer = setTimeout(()=>{ if(running) $("camHelp").hidden = false; }, 7000);
-    scanLoop();
+    scanLoop(id);
   }catch(err){
     closeCam();
+    if(err && err.name==="NoPicture"){ setStatus("The camera opened but showed no picture. Close other apps using the camera and try again, or use a photo instead.", true); return; }
     const denied = err && (err.name==="NotAllowedError" || err.name==="SecurityError");
     setStatus(denied ? "Camera access was blocked. Allow the camera for this site in your browser settings, or use a photo instead."
                      : "The camera couldn't be opened. Use a photo instead, or type the SKU.", true);
